@@ -260,6 +260,7 @@ h2 { font: 700 16px/1.2 var(--font-head); }
 .ovpeek { color: var(--muted); font-size: 13px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .ovcard[open] .ovpeek { display: none; }
 .flash { outline: 3px solid var(--accent); outline-offset: 2px; }
+.tipcard p { margin: 0; }
 .nalarm { margin: 0; font-weight: 700; font-size: 14px; }
 .apbar { position: fixed; left: max(16px, env(safe-area-inset-left, 0px)); right: max(16px, env(safe-area-inset-right, 0px)); bottom: calc(150px + env(safe-area-inset-bottom, 0px)); z-index: 7; max-width: 528px; margin-inline: auto; padding: 12px; border-radius: 16px; background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 8px; }
 .apbar .groupl { margin: 0; }
@@ -301,6 +302,12 @@ h2 { font: 700 16px/1.2 var(--font-head); }
       <p class="nalarm" id="nalarm" hidden></p>
       <p class="nmed" id="nmed" hidden></p>
       <div id="runbox"></div>
+    </section>
+
+    <section class="card tipcard" id="tipcard" aria-labelledby="tiph" hidden>
+      <div class="card-head"><h2 id="tiph">Tip for today</h2><span class="pill gsrc" id="tipsrc"></span></div>
+      <p id="tiptext"></p>
+      <p class="fine" id="tipwhy"></p>
     </section>
 
     <div class="alerts" id="alerts"></div>
@@ -891,7 +898,7 @@ h2 { font: 700 16px/1.2 var(--font-head); }
     if (!db) return Promise.resolve();
     return queue(col + "/" + id, function () { var ref = db.doc(col + "/" + id); return data ? ref.set(data) : ref.delete(); });
   }
-  function afterChange() { renderRun(); renderLogs(); renderTotals(); renderWeight(); renderChart(); renderRecent(); renderTrends(); renderNext(); }
+  function afterChange() { renderRun(); renderLogs(); renderTotals(); renderWeight(); renderChart(); renderRecent(); renderTrends(); renderNext(); renderTip(); }
 
   /* ---------- logging ---------- */
   var KINDS = {
@@ -1938,7 +1945,7 @@ h2 { font: 700 16px/1.2 var(--font-head); }
   });
 
   /* ---------- key facts: dated facts that never age out; Claude drafts, she confirms ---------- */
-  var facts = new Map(), factEditing = false, factBusy = false;
+  var facts = new Map(), factEditing = false, factBusy = false, factOpen = {};
   var FACT_TOPICS = ["vet", "health", "medicine", "feeding", "behavior", "milestone", "care"];
   function factList() {
     var a = []; facts.forEach(function (v, id) { a.push({ id: id, v: v }); });
@@ -1956,12 +1963,28 @@ h2 { font: 700 16px/1.2 var(--font-head); }
     if (!tc || !box) return;
     var list = factList(), drafts = list.filter(function (f) { return f.v.status !== "confirmed"; }).length;
     tc.hidden = !drafts;
-    $("factsmsg").textContent = drafts + (drafts === 1 ? " fact" : " facts") + " drafted from your notes. Confirm or fix them so Claude uses them.";
+    $("factsmsg").textContent = drafts + (drafts === 1 ? " fact" : " facts") + " to confirm. Confirm or fix them.";
     $("factdraft").disabled = !db || !sampleFn || factBusy; $("factadd").disabled = !db;
     $("factsub").textContent = list.length ? list.length + (list.length === 1 ? " fact" : " facts") + (drafts ? ", " + drafts + " to confirm" : "") : "";
     if (factEditing) return;
     box.textContent = "";
     if (!list.length) { box.appendChild(el("p", "muted", "No key facts yet.")); return; }
+    var draftBox = document.createElement("div"), conf = list.filter(function (f) { return f.v.status === "confirmed"; }), groups = {}, bgd = null, bgbody = null;
+    if (conf.length) {
+      bgd = document.createElement("details"); bgd.className = "addbox"; bgd.open = !!factOpen.bg;
+      bgd.appendChild(el("summary", null, "Background (" + conf.length + " confirmed)"));
+      bgd.addEventListener("toggle", function () { factOpen.bg = bgd.open; });
+      bgbody = el("div", "sbody"); bgd.appendChild(bgbody);
+    }
+    function groupBox(t) {
+      if (!groups[t]) {
+        var gd = document.createElement("details"), n = conf.filter(function (x) { return (x.v.topic || "care") === t; }).length;
+        gd.open = !!factOpen[t]; gd.appendChild(el("summary", null, t + " (" + n + ")"));
+        gd.addEventListener("toggle", function () { factOpen[t] = gd.open; });
+        var inner = el("div", "sbody"); gd.appendChild(inner); bgbody.appendChild(gd); groups[t] = inner;
+      }
+      return groups[t];
+    }
     list.forEach(function (f) {
       var row = el("div", "gi"), tags = el("div", "acts");
       tags.appendChild(el("span", "pill " + (f.v.status === "confirmed" ? "ok" : "watch"), f.v.status === "confirmed" ? "Confirmed" : "Draft"));
@@ -1993,8 +2016,9 @@ h2 { font: 700 16px/1.2 var(--font-head); }
         if (!armed) { armed = true; del.textContent = "Confirm"; timer = setTimeout(function () { armed = false; del.textContent = "Delete"; }, 3000); return; }
         clearTimeout(timer); facts.delete(f.id); writeDoc("facts", f.id, null); renderFacts();
       });
-      acts.appendChild(ed); acts.appendChild(del); row.appendChild(acts); box.appendChild(row);
+      acts.appendChild(ed); acts.appendChild(del); row.appendChild(acts); (f.v.status === "confirmed" ? groupBox(f.v.topic || "care") : draftBox).appendChild(row);
     });
+    box.appendChild(draftBox); if (bgd) box.appendChild(bgd);
   }
   function keyFactsText() {
     var c = [], d = [];
@@ -2058,7 +2082,7 @@ h2 { font: 700 16px/1.2 var(--font-head); }
   /* ---------- Claude's read: the one place advice is written ---------- */
   var ovLoaded = false, ovAutoDone = false, ovCtrl = null, ovBusy = false, loadedSet = {};
   var NEED = ["feeds", "weights", "logs", "vaccines", "overview", "birth", "schedule", "profile"];
-  function mark(k) { loadedSet[k] = true; }
+  function mark(k) { loadedSet[k] = true; renderTip(); }
   function allLoaded() { return NEED.every(function (k) { return loadedSet[k]; }); }
   function unusualPoop(v) {
     return v.texture === "watery" || v.texture === "pasty" || ["red", "black", "white or grey", "green"].indexOf(v.color) >= 0;
@@ -2135,7 +2159,7 @@ h2 { font: 700 16px/1.2 var(--font-head); }
     "5-6 weeks (550-650 g): highly playful and curious, chases, pounces, wrestles, bats at toys, runs, changes direction, climbs low objects. Safe toys and gentle human interaction support development. Good age to socialize outdoor kittens. Weaning is gradual and kitten-led. Sit with her at meals, offer by hand or spoon, watch for meat nursing. Put her in the litter box after meals. First FVRCP per shelter guidelines at this age. Weigh after meals and scale back to the bottle if weight drops.",
     "6-7 weeks (650-750 g): very active and coordinated, runs, pounces, wrestles, climbs, jumps off low surfaces. Safe toys and regular gentle interaction with people build confidence. Good time for fosters to socialize. Mostly weaned, kitten-led. Reliable litter use. Playpen or kitten-proofed bathroom, no heat source unless sick or the room is cold."
   ];
-  /* Kitten Lady topic notes, read 23 Nov 2026 (kittenlady.org weaning, weaned, fostering, socializing, development). Pages pasted by the user. */
+  /* Kitten Lady topic notes, read 23 Nov 2026 (kittenlady.org weaning, weaned, fostering, socializing, development), plus how to stop a kitten from biting you, added 3 Dec 2026. Pages pasted by the user. Paraphrased, not copied. */
   var TOPIC_GUIDE = [
     "Weaning: start around 5 weeks, only once back teeth (premolars) are in. No premolars means too young, step back to the bottle. Weaning should not be very messy. Offer a small amount of kitten wet food in or near the mouth, meet her where she is, spoon or fingers are fine. One or two bites is enough at first. Offer the bottle after every meaty meal until she eats on her own. Kittens may tremble on first meat, which is normal. Expect 3-10 days, never rush, no tough love. Healthy weaning gain is at least 10 g a day, so weigh and scale back if weight drops or steadies.",
     "Weaning skills she must master before the bottle stops: take a bite instead of suckling, eat from a dish instead of the hand, find food when hungry, eat enough to stop needing the bottle. Place her in front of the dish and show it repeatedly. Lower your hand toward the dish and leave it there to move from hand to dish. Fully weaned kittens get 3-4 wet meals a day plus free kibble and water.",
@@ -2148,7 +2172,9 @@ h2 { font: 700 16px/1.2 var(--font-head); }
     "Play and growth: at 4 weeks kittens begin to run and play. At 5 weeks the premolars emerge. At 6 weeks all baby teeth are in. At 7 weeks adult eye color starts to show. At 8 weeks most eat on their own and can be spayed or neutered at 2 months and 2 pounds. Fostering schedule from Kitten Lady: as they get older, factor in play time between feeds.",
     "Health, from Kitten Lady: dehydration check is the scruff tent test. Skin that falls back at once means hydrated. If it tents and is slow to settle, she is dehydrated, so see a vet. Normal for a new kitten to skip a day of poop. Over 2 days is time to act. Over 3 days needs a vet. Diarrhea that does not improve with home care after 48 hours needs a vet. Lethargy, trouble breathing, bleeding, painful eye or skin infection, or dry or white gums need a vet right away.",
     "Fleas under 6 weeks: chemical flea treatments can be very dangerous. Kitten Lady recommends washing with dish soap, a ring of soap around the neck first, then warm (not hot) water, so fleas are trapped and die. Over 6 weeks use a product made for kittens, dosed by weight, since overdosing can be fatal. Fleas often mean tapeworms too, so ask a vet about worming. Dewormer is safe from 2 weeks, dosed by a vet.",
-    "Vaccines, from Kitten Lady: first FVRCP at about 6 weeks, then two boosters 3-4 weeks apart. Rabies at 8-10 weeks. Her local vet gives vaccines at 2 months, so ask her vet which to follow."
+    "Vaccines, from Kitten Lady: first FVRCP at about 6 weeks, then two boosters 3-4 weeks apart. Rabies at 8-10 weeks. Her local vet gives vaccines at 2 months, so ask her vet which to follow.",
+    "Biting and play (Kitten Lady, how to stop a kitten from biting you): kittens are predators, so biting, chomping and pouncing are normal. From about 4 weeks they start to track prey-like objects and practice their pounce. The aim is to give the bite a better target than hands or feet. A toy has to move to interest her, so use wand toys, crinkle balls, felt mice and kicker toys. Move the toy so she stalks, chases, pounces and catches, then let her bite and bunny kick it before you move it again. Play several times a day, before meals. End with a meal or treat, which rewards the hunt.",
+    "Biting, what to do (Kitten Lady): do not wiggle fingers or tickle the belly, as that teaches her skin is prey, and future adopters will not enjoy it as she grows. If she attacks hands or feet, stop moving and hand her a kicker toy. Keep a few kicker toys within arm's reach. Do not scold. Pair every no with an equal or better yes: it is bite this, not do not bite. Kittens with a friend tend to be happier and better behaved, since they teach each other bite limits."
   ];
   /* Other sources, read 23 Nov 2026 through a summarising tool. Kitten Lady entries are shown from AGE_GUIDE and TOPIC_GUIDE by index. */
   var SRCS = {
@@ -2183,7 +2209,7 @@ h2 { font: 700 16px/1.2 var(--font-head); }
       { s: "ICC", t: "Use a low-sided tray with litter about 3 cm deep. Avoid scented litter, liners and self-cleaning trays. Scoop solids daily and clean the tray at least weekly. Place her in the tray after feeding or waking if she seems unsure." },
       { s: "CFHC", t: "Most kittens prefer boxes without hoods and with low sides. Most cats prefer unscented, fine litter. Scoop and change often, as cats avoid a dirty box." }
     ] },
-    { id: "play", title: "Play, biting and scratching", kl: [], items: [
+    { id: "play", title: "Play, biting and scratching", kl: [12, 13], items: [
       { s: "UCD", t: "Offer toys such as a feather on a string, toy mice, balls rolled across the floor or crumpled paper. Rotate toys to learn which she likes. Switch her to a toy as soon as she goes for your hands or feet." },
       { s: "UCD", t: "Do not wrestle. Do not use hands or feet as toys. Do not hit, kick or yell. Handling often and early, especially from about 3 to 7 weeks, lowers aggression toward people. See your vet if rough play is excessive or she seems painful when touched in one spot." },
       { s: "ICC", t: "Wand toys, kicking toys and puzzle feeders work well. Count puzzle-feeder food in her daily ration. Avoid laser pointers, which can frustrate kittens and may harm eyes. Use string and elastic toys only with supervision." },
@@ -2258,7 +2284,7 @@ h2 { font: 700 16px/1.2 var(--font-head); }
     var box = $("gsrc"); box.textContent = "";
     Object.keys(SRCS).forEach(function (k) {
       var s = SRCS[k], row = el("div", "gsl"); row.appendChild(el("b", null, s.name));
-      if (!s.links.length) row.appendChild(el("span", "fine", "Pages you pasted: weaning, weaned kittens, fostering 101, socializing, development, litter, and the feeding chart by age and weight."));
+      if (!s.links.length) row.appendChild(el("span", "fine", "Pages you pasted: weaning, weaned kittens, fostering 101, socializing, development, litter, how to stop a kitten from biting you, and the feeding chart by age and weight."));
       s.links.forEach(function (l) { var a = el("a", null, l[0]); a.href = l[1]; a.target = "_blank"; a.rel = "noopener noreferrer"; row.appendChild(a); });
       box.appendChild(row);
     });
@@ -2275,6 +2301,79 @@ h2 { font: 700 16px/1.2 var(--font-head); }
     items.forEach(function (it) {
       var row = el("div", "gi"); row.appendChild(el("span", "pill gsrc", SRCS[it.s].name)); row.appendChild(el("p", null, it.t)); box.appendChild(row);
     });
+  }
+
+  /* ---------- tip of the day: by age and keywords in the last 7 days of notes ---------- */
+  var TIPS = [
+    { id: "kl-bite1", s: "KL", w: [4, 99], kw: ["bite", "biting", "hands", "hand", "fingers", "nip", "attack", "teeth"], t: "Biting is normal practice for a young hunter. Give the bite a better target than hands or feet: a kicker toy or a felt mouse." },
+    { id: "kl-bite2", s: "KL", w: [4, 99], kw: ["bite", "biting", "feet", "toes", "ambush", "rough", "pounce"], t: "When she goes for your hands or feet, stop moving and hand her a kicker toy. Do not scold. Pair every no with a better yes." },
+    { id: "kl-play1", s: "KL", w: [4, 99], kw: ["play", "toy", "toys", "pounce", "energy", "zoomies", "run", "running"], t: "Play before a meal. Let her catch the toy, bite and bunny kick it before you move it again, then feed her. It copies hunt, then eat." },
+    { id: "kl-hand", s: "KL", w: [4, 99], kw: ["wiggle", "tickle", "belly", "fingers", "hand", "hands"], t: "Skip finger wiggling and belly tickles. They teach her that skin is prey, and the habit is harder to undo as she grows." },
+    { id: "kl-reach", s: "KL", w: [4, 99], kw: ["bite", "biting", "lap", "shoulder", "climb"], t: "Keep a few kicker toys within arm's reach, so you can redirect a bite at once instead of reacting." },
+    { id: "kl-age56", s: "KL", w: [5, 7], kw: ["play", "toy", "toys", "run", "climb", "jump"], t: "At this age she is playful and curious. She chases, pounces, wrestles and climbs low objects. Safe toys and gentle time with people support development." },
+    { id: "kl-social", s: "KL", w: [3, 9], kw: ["hold", "handle", "handling", "scared", "shy", "afraid"], t: "Use mealtimes for good contact with people. Add only one or two new experiences per session. Do not flood or force." },
+    { id: "kl-voice", s: "KL", w: [3, 9], kw: ["sound", "noise", "voice", "tv", "radio", "cry", "cries"], t: "Read aloud, or leave a radio or audiobook on low, so she learns human voices." },
+    { id: "cp-sound", s: "CP", w: [2, 8], kw: ["sound", "noise", "loud", "vacuum", "scared", "startled"], t: "Introduce a new sound barely audible while she is out of the room. Play each sound at least once a day and raise the volume slowly." },
+    { id: "kl-water", s: "KL", w: [4, 99], kw: ["water", "drink", "dish", "bowl", "thirsty"], t: "From weaning, offer a small shallow water dish, cleaned and refilled daily. She should drink confidently within 1 to 3 days. Never cow's milk." },
+    { id: "kl-litter", s: "KL", w: [4, 99], kw: ["litter", "pellet", "pee", "poop", "box", "kennel"], t: "Litter for a kitten this young: natural pellets, no fragrance, no clumping until 2 to 3 months and well used to the box." },
+    { id: "ucd-toys", s: "UCD", w: [3, 99], kw: ["toy", "toys", "bored", "play"], t: "Rotate toys to learn which she likes. Switch her to a toy as soon as she goes for your hands or feet." },
+    { id: "ucd-rough", s: "UCD", w: [3, 99], kw: ["rough", "wrestle", "aggressive", "bite", "biting"], t: "Do not wrestle, hit, kick or yell. Hands and feet are not toys. See your vet if rough play is excessive or she seems painful when touched in one spot." },
+    { id: "icc-laser", s: "ICC", w: [3, 99], kw: ["laser", "play", "toy", "toys"], t: "Skip laser pointers. They can frustrate kittens and may harm eyes. Use string or elastic toys only while you watch." },
+    { id: "cfhc-scratch", s: "CFHC", w: [3, 99], kw: ["scratch", "scratching", "furniture", "curtain", "claws"], t: "Scratching is normal. A vertical post suits furniture and drapes. Flat cardboard or a log on its side suits floors. Reward use." },
+    { id: "kl-safe", s: "KL", w: [3, 99], kw: ["escape", "climb", "climbing", "stairs", "stuck", "outside"], t: "Kitten-proof her space: trash cans, toilets, curtains she can climb, toxic plants and small gaps where she can get stuck." },
+    { id: "bf-people", s: "BF", w: [5, 99], kw: ["visitor", "visitors", "people", "guest", "child", "son", "kids"], t: "From 5 weeks, meet different people, children included, in short supervised visits. Meet other animals only briefly, calmly and supervised, as kittens can carry diseases." }
+  ];
+  var tipShown = "";
+  function arr(x) { return Array.isArray(x) ? x : []; }
+  function tipStore() {
+    try { var t = localStorage.getItem("kl.tips"), o = t ? JSON.parse(t) : null; if (o && o.byDay && o.why && Array.isArray(o.order)) return o; } catch (e) {}
+    return { byDay: {}, why: {}, order: [] };
+  }
+  function tipSave(o) { try { localStorage.setItem("kl.tips", JSON.stringify(o)); } catch (e) {} }
+  function tipHash(str) { var h = 7, i; for (i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) % 100003; return h; }
+  function recentNoteText(days) {
+    var n0 = addKey(todayKey(), -days), a = [];
+    logs.forEach(function (v) { if (v.date >= n0) { if (v.note) a.push(String(v.note)); arr(v.moods).concat(arr(v.signs)).forEach(function (m) { a.push(String(m)); }); } });
+    feeds.forEach(function (v) { if (v.date >= n0) { if (v.note) a.push(String(v.note)); arr(v.appetite).forEach(function (m) { a.push(String(m)); }); } });
+    return a.join(" ").toLowerCase();
+  }
+  function tipPick(day) {
+    var wk = Math.floor(ageDays() / 7), i;
+    var pool = TIPS.filter(function (t) { return wk >= t.w[0] && wk < t.w[1]; });
+    if (!pool.length) pool = TIPS.slice();
+    var text = recentNoteText(7), text2 = recentNoteText(1), hits = {}, hits2 = {}, score = {};
+    function find(t, tx) { return t.kw.filter(function (k) { return new RegExp("\\b" + k + "(s|es|ed|ing)?\\b").test(tx); }); }
+    pool.forEach(function (t) { hits2[t.id] = find(t, text2); hits[t.id] = hits2[t.id].concat(find(t, text).filter(function (k) { return hits2[t.id].indexOf(k) < 0; })); score[t.id] = hits[t.id].length + 2 * hits2[t.id].length; });
+    var st = tipStore(), ex = st.byDay[day], cur = null;
+    if (ex) { for (i = 0; i < pool.length; i++) if (pool[i].id === ex) cur = pool[i]; }
+    function whyOf(t) {
+      var h = [], seen = {};
+      hits[t.id].forEach(function (k) { var st4 = k.slice(0, 4); if (!seen[st4]) { seen[st4] = 1; h.push(k); } });
+      return h.length ? "Picked because your notes mention " + h.slice(0, 2).join(" and ") + "." : "For his age, about " + wk + " weeks.";
+    }
+    if (cur) {
+      var ch = score[cur.id], better = pool.some(function (t) { return score[t.id] > ch; });
+      if (ch > 0 || !better) return { tip: cur, why: ch > 0 ? whyOf(cur) : (st.why[day] || whyOf(cur)) };
+      var li = st.order.lastIndexOf(ex); if (li >= 0) st.order.splice(li, 1);
+    }
+    var recent = st.order.slice(-Math.min(8, pool.length - 1)), cand = pool.filter(function (t) { return recent.indexOf(t.id) < 0; });
+    if (!cand.length) cand = pool;
+    cand.sort(function (a, b) { return (score[b.id] - score[a.id]) || (tipHash(day + a.id) - tipHash(day + b.id)); });
+    var pick = cand[0], why = whyOf(pick);
+    st.byDay[day] = pick.id; st.why[day] = why; st.order.push(pick.id);
+    var keys = Object.keys(st.byDay).sort(); while (keys.length > 14) { var k = keys.shift(); delete st.byDay[k]; delete st.why[k]; }
+    if (st.order.length > 60) st.order = st.order.slice(-60);
+    tipSave(st);
+    return { tip: pick, why: why };
+  }
+  function renderTip() {
+    var card = $("tipcard"); if (!card) return;
+    var ok = false; try { ok = allLoaded(); } catch (e) {}
+    if (!ok) return;
+    var day = todayKey(), p = tipPick(day); if (!p) { card.hidden = true; return; }
+    if (tipShown === day + p.tip.id) return;
+    tipShown = day + p.tip.id;
+    $("tiptext").textContent = p.tip.t; $("tipsrc").textContent = SRCS[p.tip.s].name; $("tipwhy").textContent = p.why; card.hidden = false;
   }
   function trendsText() {
     var S = stateNow(), now = S.now, D = 24 * HOUR, L = [];
@@ -2477,9 +2576,9 @@ h2 { font: 700 16px/1.2 var(--font-head); }
   $("gfind").addEventListener("input", renderGuides);
   renderGuides(); renderSources();
   buildKinds(); showTab(location.hash.replace("#", "")); ready(false); refresh();
-  setInterval(function () { rollDay(); renderNext(); renderMeds(); }, 60000); setInterval(tickRun, 1000);
+  setInterval(function () { rollDay(); renderNext(); renderMeds(); renderTip(); }, 60000); setInterval(tickRun, 1000);
   $("ovcard").addEventListener("toggle", function () { if ($("ovcard").open) ovAuto(); });
-  document.addEventListener("visibilitychange", function () { if (document.hidden) flushUsage(); else { rollDay(); renderNext(); renderMeds(); } });
+  document.addEventListener("visibilitychange", function () { if (document.hidden) flushUsage(); else { rollDay(); renderNext(); renderMeds(); renderTip(); } });
   window.addEventListener("pagehide", flushUsage);
   $("medtoggle").addEventListener("click", function () { medOpen = !medOpen; renderMeds(); });
 
